@@ -49,6 +49,21 @@ CHANNEL_FLOAT_HIDE_GREEN_THRESHOLD = 50
 # 对话框中部的选项绿框/插图绿块实测 2700+，由此分离
 CHANNEL_FLOAT_HIDE_AREA_LIMIT = 1500
 
+# ===== 360 渠道服（com.bilibili.blhx.qihoo）固定位置悬浮球 =====
+# 360 SDK 悬浮球停靠位置由用户拖拽后记忆，同一设备上位置固定。
+# 与 4399 不同：点球后弹出的是「全屏侧滑面板」（锚定屏幕左侧，位置恒定，
+# 不随球位置移动），面板内「隐藏浮球」为固定坐标。
+# 实测（1280x720 横屏，MuMu）：
+#   球拖到左下角时约 (8, 660)，点击 (20, 665) 可命中
+#   面板中「隐藏浮球」(187, 557)，「切换账号」(187, 453) 勿点
+FLOAT_360_PACKAGE = 'com.bilibili.blhx.qihoo'
+# 球点击位置（1280x720 逻辑坐标）——手机实测：球心约(22,424)，取露出部分中心
+FLOAT_360_BALL_POS = (30, 424)
+# 点球后侧边栏左侧导航「个人」位置（真实帧实测蓝色头像中心，切到个人页）
+FLOAT_360_PROFILE_POS = (48, 70)
+# 个人页内「隐藏浮球」位置（真实帧像素分析实测中心 182,547）
+FLOAT_360_HIDE_POS = (182, 547)
+
 
 def _scale_area(area, width, height):
     """将 1280x720 逻辑坐标区域缩放到实际分辨率。
@@ -241,9 +256,11 @@ class ChannelFloatHandler(ModuleBase):
     def _enabled(self) -> bool:
         """检查渠道服悬浮球处理是否启用。
 
-        仅当游戏为 4399 渠道服（包名 com.bilibili.blhx.m4399 且服务器为
-        cn_channel-*）时，开关 Restart.MoveChannelFloat 才生效；
-        其他服务器即使开启开关也不会生效。
+        支持两种渠道服：
+        - 4399（com.bilibili.blhx.m4399）：绿标定位 + 拖拽隐藏，
+          需 ServerName 为 cn_channel-*；
+        - 360（com.bilibili.blhx.qihoo）：固定位置点击 + 面板隐藏，
+          包名唯一，不强制校验 ServerName（用户常置 disabled）。
 
         Returns:
             bool: 是否启用悬浮球处理。
@@ -255,8 +272,156 @@ class ChannelFloatHandler(ModuleBase):
         server_name = str(deep_get(self.config.data, 'Alas.Emulator.ServerName', default=''))
         if package == 'com.bilibili.blhx.m4399' and server_name.startswith('cn_channel-'):
             return True
-        logger.info(f'[渠道悬浮球] 未启用：非 4399 渠道服（server={server_name}, package={package}）')
+        if package == FLOAT_360_PACKAGE:
+            return True
+        logger.info(f'[渠道悬浮球] 未启用：非渠道服（server={server_name}, package={package}）')
         return False
+
+    def _locate_360_ball(self):
+        """定位 360 悬浮球。
+
+        360 SDK 把球位置存在游戏 shared_prefs：
+        ``/data/data/com.bilibili.blhx.qihoo/shared_prefs/q_p2_float_wnd_sp.xml``
+        字段 ``q_p2_float_x_`` / ``q_p2_float_y_``（x 为负表示球大部分在屏幕外）。
+        这是"位置记忆"的真实来源，直接读取比图像识别可靠得多。
+
+        优先级：配置标定坐标 > 读取 SDK 存储 > 边缘纯白特征兜底。
+
+        Returns:
+            tuple | None: 球中心坐标。
+        """
+        height, width = self.device.image.shape[:2]
+
+        # 1) 用户配置标定坐标优先
+        bx = int(deep_get(self.config.data, 'Restart.Restart.Float360BallX', default=-1))
+        by = int(deep_get(self.config.data, 'Restart.Restart.Float360BallY', default=-1))
+        if bx >= 0 and by >= 0:
+            logger.info(f'[360悬浮球] 使用配置标定坐标 ({bx}, {by})')
+            return (bx, by)
+
+        # 2) 读取 360 SDK 存储的球位置
+        pos = self._read_360_sdk_pos()
+        if pos is not None:
+            sx, sy = pos
+            # 球心 x 为负（球在屏幕外），点击落在屏幕内侧一点
+            click_x = max(6, int(sx) + 70)
+            click_y = int(sy)
+            logger.info(f'[360悬浮球] SDK存储位置 ({sx}, {sy}) -> 点击 ({click_x}, {click_y})')
+            return (click_x, click_y)
+
+        # 3) 兜底：边缘纯白中性像素质心（仅在画面较干净时可靠）
+        img = self.device.image
+        band = max(1, int(90 * width / 1280))
+        best = None
+        for side in ('left', 'right'):
+            x_base = 0 if side == 'left' else width - band
+            strip = img[:, x_base:x_base + band]
+            r = strip[:, :, 0].astype(int)
+            g = strip[:, :, 1].astype(int)
+            b = strip[:, :, 2].astype(int)
+            mask = ((r > 245) & (g > 245) & (b > 245)
+                    & (abs(r - g) < 12) & (abs(g - b) < 12))
+            ys, xs = mask.nonzero()
+            if not (120 <= len(xs) <= 3000):
+                continue
+            cx = x_base + int(xs.mean())
+            cy = int(ys.mean())
+            if best is None or len(xs) > best[0]:
+                best = (len(xs), cx, cy)
+        if best is None:
+            logger.info('[360悬浮球] 所有定位方式均失败')
+            return None
+        _, cx, cy = best
+        logger.info(f'[360悬浮球] 兜底定位 ({cx}, {cy})，纯白像素 {best[0]}')
+        return (cx, cy)
+
+    def _read_360_sdk_pos(self):
+        """读取 360 SDK 存储的悬浮球位置。
+
+        Returns:
+            tuple | None: (x, y)，读取失败返回 None。
+        """
+        paths = [
+            '/data/data/com.bilibili.blhx.qihoo/shared_prefs/q_p2_float_wnd_sp.xml',
+        ]
+        try:
+            import xml.etree.ElementTree as ET
+            for p in paths:
+                try:
+                    root = ET.parse(p).getroot()
+                except (OSError, ET.ParseError):
+                    continue
+                vals = {}
+                for node in root:
+                    n = node.get('name')
+                    if n == 'q_p2_float_x_':
+                        vals['x'] = int(node.get('value'))
+                    elif n == 'q_p2_float_y_':
+                        vals['y'] = int(node.get('value'))
+                if 'x' in vals and 'y' in vals:
+                    return (vals['x'], vals['y'])
+        except Exception as e:
+            logger.warning(f'[360悬浮球] 读取 SDK 球位置失败: {e}')
+        return None
+
+    def _run_360(self) -> bool:
+        """360 渠道服：自动定位悬浮球并点击，弹出侧边栏后点「隐藏浮球」。
+
+        360 SDK 悬浮球位置由用户拖拽后记忆，但换设备或重新拖拽会变，
+        因此用纯白中性像素特征自动定位；点球后侧边栏锚定屏幕左侧，
+        「隐藏浮球」为屏幕固定坐标。
+
+        Returns:
+            bool: True 表示已执行；False 表示跳过。
+        """
+        if not self.device.app_is_running():
+            logger.info('[360悬浮球] 游戏进程未运行，跳过')
+            return True
+        logger.hr('360渠道服悬浮球处理', level=2)
+        self.device.screenshot()
+
+        height, width = self.device.image.shape[:2]
+
+        def _btn(pos, name):
+            x = int(pos[0]); y = int(pos[1])
+            pad = int(10 * width / 1280)
+            return Button(
+                area=(x - pad, y - pad, x + pad, y + pad),
+                color=(),
+                button=(x - pad, y - pad, x + pad, y + pad),
+                name=name,
+            )
+
+        # 1) 自动定位并点击悬浮球，弹出侧边栏
+        ball = self._locate_360_ball()
+        if ball is None:
+            # 兜底：配置的固定坐标
+            bx = int(FLOAT_360_BALL_POS[0] * width / 1280)
+            by = int(FLOAT_360_BALL_POS[1] * height / 720)
+            logger.info(f'[360悬浮球] 定位失败，使用兜底坐标 ({bx}, {by})')
+            ball = (bx, by)
+        logger.info(f'[360悬浮球] 点击悬浮球 {ball}')
+        self.device.click(_btn(ball, 'FLOAT_360_BALL'))
+        time.sleep(1.2)  # 等侧边栏滑出
+
+        # 2) 点左侧导航「个人」——侧边栏会记住上次停留的页（福利/钱包等），
+        #    必须先切到个人页，「隐藏浮球」才在该页固定坐标处。
+        px = int(FLOAT_360_PROFILE_POS[0] * width / 1280)
+        py = int(FLOAT_360_PROFILE_POS[1] * height / 720)
+        self.device.screenshot()
+        logger.info(f'[360悬浮球] 点击「个人」({px}, {py})')
+        self.device.click(_btn((px, py), 'FLOAT_360_PROFILE'))
+        time.sleep(0.8)
+
+        # 3) 点「隐藏浮球」
+        hide_x = int(FLOAT_360_HIDE_POS[0] * width / 1280)
+        hide_y = int(FLOAT_360_HIDE_POS[1] * height / 720)
+        self.device.screenshot()
+        logger.info(f'[360悬浮球] 点击「隐藏浮球」({hide_x}, {hide_y})')
+        self.device.click(_btn((hide_x, hide_y), 'FLOAT_360_HIDE'))
+        time.sleep(0.8)
+        logger.info('[360悬浮球] 处理完成')
+        return True
 
     def handle_channel_float(self, ball_pos) -> bool:
         """拖拽悬浮球到屏幕中下，等待「隐藏」对话框弹出后点击「隐藏」并验证关闭。
@@ -396,6 +561,10 @@ class ChannelFloatHandler(ModuleBase):
         """
         if not self._enabled():
             return True
+        # 360 渠道服走固定坐标流程（位置记忆 + 锚定面板），与 4399 拖拽流程不同
+        package = str(deep_get(self.config.data, 'Alas.Emulator.PackageName', default=''))
+        if package == FLOAT_360_PACKAGE:
+            return self._run_360()
         # 游戏进程未运行时直接跳过，避免阻塞调度器的 GameNotRunning -> Restart 流程
         if not self.device.app_is_running():
             logger.info('[渠道悬浮球] 游戏进程未运行，跳过检查')
